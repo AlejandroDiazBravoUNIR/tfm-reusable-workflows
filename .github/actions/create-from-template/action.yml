@@ -1,0 +1,78 @@
+name: Create from template
+description: Crea un repo desde un template y prepara la rama feature/placeholding con los placeholders resueltos (requiere GH_TOKEN).
+inputs:
+  template:
+    description: Nombre del repo template (misma organización)
+    required: true
+  name:
+    description: Nombre del repo nuevo
+    required: true
+  description:
+    description: Descripción del repo
+    required: false
+    default: Repositorio generado por la plataforma IDP
+  values:
+    description: Objeto JSON clave/valor para sustituir {{clave}}
+    required: false
+    default: '{}'
+  branch:
+    description: Rama donde se aplican los placeholders
+    required: false
+    default: feature/placeholding
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        OWNER: ${{ github.repository_owner }}
+        TEMPLATE: ${{ inputs.template }}
+        NAME: ${{ inputs.name }}
+        DESC: ${{ inputs.description }}
+        VALUES: ${{ inputs.values }}
+        BRANCH: ${{ inputs.branch }}
+      run: |
+        set -euo pipefail
+        if gh repo view "$OWNER/$NAME" >/dev/null 2>&1; then
+          echo "El repo $OWNER/$NAME ya existe, se reutiliza."
+        else
+          gh api -X POST "repos/$OWNER/$TEMPLATE/generate" \
+            -f owner="$OWNER" -f name="$NAME" -f description="$DESC" -F private=false >/dev/null
+          echo "Repo $OWNER/$NAME creado desde $TEMPLATE."
+        fi
+
+        for i in $(seq 1 30); do
+          gh api "repos/$OWNER/$NAME/commits?per_page=1" >/dev/null 2>&1 && break
+          sleep 4
+        done
+
+        WORK=$(mktemp -d)
+        git clone -q "https://x-access-token:${GH_TOKEN}@github.com/${OWNER}/${NAME}.git" "$WORK"
+        cd "$WORK"
+        git config user.name "idp-bot"
+        git config user.email "idp-bot@users.noreply.github.com"
+
+        if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+          echo "La rama $BRANCH ya existe, se omite la resolución de placeholders."
+          exit 0
+        fi
+
+        git checkout -q -b "$BRANCH"
+        while IFS= read -r k; do
+          v=$(jq -r --arg k "$k" '.[$k]' <<<"$VALUES")
+          ve=$(printf '%s' "$v" | sed -e 's/[\/&|]/\\&/g')
+          grep -rlF "{{${k}}}" . --exclude-dir=.git --exclude-dir=.github 2>/dev/null \
+            | xargs -r sed -i "s|{{${k}}}|${ve}|g"
+        done < <(jq -r 'keys[]' <<<"$VALUES")
+
+        if grep -rnE '\{\{[a-z_]+\}\}' . --exclude-dir=.git --exclude-dir=.github; then
+          echo "::error::Quedan placeholders sin resolver en $NAME"; exit 1
+        fi
+
+        git add -A
+        if git diff --cached --quiet; then
+          echo "Sin cambios que aplicar."
+        else
+          git commit -q -m "chore: resolver placeholders de la plataforma"
+        fi
+        git push -q origin "$BRANCH"
+        echo "Rama $BRANCH publicada en $NAME."

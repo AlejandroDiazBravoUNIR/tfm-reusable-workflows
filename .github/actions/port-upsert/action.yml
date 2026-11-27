@@ -1,0 +1,34 @@
+name: Port upsert
+description: Crea o actualiza una entidad en el catálogo de Port. Lee PORT_CLIENT_ID, PORT_CLIENT_SECRET y PORT_API_URL del entorno. Nunca hace fallar el workflow.
+inputs:
+  blueprint:
+    description: Identificador del blueprint
+    required: true
+  identifier:
+    description: Identificador de la entidad
+    required: true
+  title:
+    description: Título de la entidad
+    required: true
+  properties:
+    description: Propiedades en JSON
+    required: true
+  relations:
+    description: Relaciones en JSON
+    required: false
+    default: '{}'
+runs:
+  using: composite
+  steps:
+    - continue-on-error: true
+      uses: port-labs/port-github-action@v1
+      with:
+        clientId: ${{ env.PORT_CLIENT_ID }}
+        clientSecret: ${{ env.PORT_CLIENT_SECRET }}
+        baseUrl: ${{ env.PORT_API_URL || 'https://api.getport.io' }}
+        operation: UPSERT
+        blueprint: ${{ inputs.blueprint }}
+        identifier: ${{ inputs.identifier }}
+        title: ${{ inputs.title }}
+        properties: ${{ inputs.properties }}
+        relations: ${{ inputs.relations }}

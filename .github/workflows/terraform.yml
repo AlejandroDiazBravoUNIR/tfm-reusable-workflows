@@ -1,0 +1,92 @@
+name: Terraform (reutilizable)
+
+on:
+  workflow_call:
+    inputs:
+      action:
+        description: plan | apply | destroy
+        type: string
+        required: true
+      aws_role_arn:
+        type: string
+        required: true
+      aws_region:
+        type: string
+        required: true
+      state_bucket:
+        type: string
+        required: true
+      lock_table:
+        type: string
+        required: true
+      state_key:
+        type: string
+        required: true
+      working_directory:
+        type: string
+        required: false
+        default: terraform
+      terraform_version:
+        type: string
+        required: false
+        default: 1.9.8
+
+jobs:
+  terraform:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      TF_IN_AUTOMATION: "true"
+      TF_VAR_state_bucket: ${{ inputs.state_bucket }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working_directory }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+          role-session-name: tf-${{ github.run_id }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ inputs.terraform_version }}
+          terraform_wrapper: false
+
+      - name: Init
+        env:
+          STATE_BUCKET: ${{ inputs.state_bucket }}
+          STATE_KEY: ${{ inputs.state_key }}
+          LOCK_TABLE: ${{ inputs.lock_table }}
+          REGION: ${{ inputs.aws_region }}
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=$STATE_BUCKET" \
+            -backend-config="key=$STATE_KEY" \
+            -backend-config="region=$REGION" \
+            -backend-config="dynamodb_table=$LOCK_TABLE" \
+            -backend-config="encrypt=true"
+
+      - name: Format y validación
+        if: ${{ inputs.action == 'plan' }}
+        run: |
+          terraform fmt -check -recursive
+          terraform validate
+
+      - name: Plan
+        if: ${{ inputs.action == 'plan' }}
+        run: |
+          terraform plan -input=false -no-color -lock-timeout=5m | tee plan.txt
+          { echo '### Terraform plan'; echo '```'; tail -n 60 plan.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Apply
+        if: ${{ inputs.action == 'apply' }}
+        run: terraform apply -input=false -auto-approve -no-color -lock-timeout=5m
+
+      - name: Destroy
+        if: ${{ inputs.action == 'destroy' }}
+        run: terraform destroy -input=false -auto-approve -no-color -lock-timeout=5m

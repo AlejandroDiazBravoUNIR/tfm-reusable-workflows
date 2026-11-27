@@ -1,0 +1,149 @@
+name: Container CI/CD (reutilizable)
+
+on:
+  workflow_call:
+    inputs:
+      runtime:
+        description: node | python
+        type: string
+        required: true
+      tech_version:
+        description: Versión de Node o Python para los tests
+        type: string
+        required: true
+      app_version:
+        type: string
+        required: true
+      push:
+        description: Publicar la imagen en ECR
+        type: boolean
+        default: false
+      deploy:
+        description: Desplegar en ECS (implica push)
+        type: boolean
+        default: false
+      aws_role_arn:
+        type: string
+        required: false
+        default: ''
+      aws_region:
+        type: string
+        required: false
+        default: ''
+      ecr_repository:
+        type: string
+        required: false
+        default: ''
+      ecs_cluster:
+        type: string
+        required: false
+        default: ''
+      ecs_service:
+        type: string
+        required: false
+        default: ''
+      task_family:
+        type: string
+        required: false
+        default: ''
+      container_name:
+        type: string
+        required: false
+        default: ''
+      trivy_severity:
+        type: string
+        required: false
+        default: CRITICAL,HIGH
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      TAG: ${{ inputs.app_version }}-${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Node - preparar
+        if: ${{ inputs.runtime == 'node' }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.tech_version }}
+      - name: Node - tests
+        if: ${{ inputs.runtime == 'node' }}
+        run: |
+          npm ci
+          npm test
+
+      - name: Python - preparar
+        if: ${{ inputs.runtime == 'python' }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.tech_version }}
+      - name: Python - tests
+        if: ${{ inputs.runtime == 'python' }}
+        run: |
+          pip install -r requirements.txt
+          python -m unittest discover -s tests -t .
+
+      - name: Build de la imagen
+        run: docker build -t app:ci .
+
+      - name: Escaneo de vulnerabilidades (Trivy)
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: app:ci
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          vuln-type: os,library
+          severity: ${{ inputs.trivy_severity }}
+
+      - name: Credenciales AWS (OIDC)
+        if: ${{ inputs.push || inputs.deploy }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ inputs.aws_role_arn }}
+          aws-region: ${{ inputs.aws_region }}
+
+      - name: Login en ECR
+        if: ${{ inputs.push || inputs.deploy }}
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Push a ECR
+        if: ${{ inputs.push || inputs.deploy }}
+        env:
+          REGISTRY: ${{ steps.ecr.outputs.registry }}
+          REPO: ${{ inputs.ecr_repository }}
+        run: |
+          docker tag app:ci "$REGISTRY/$REPO:$TAG"
+          docker tag app:ci "$REGISTRY/$REPO:latest"
+          docker push "$REGISTRY/$REPO:$TAG"
+          docker push "$REGISTRY/$REPO:latest"
+          echo "IMAGE=$REGISTRY/$REPO:$TAG" >> "$GITHUB_ENV"
+
+      - name: Desplegar en ECS
+        if: ${{ inputs.deploy }}
+        env:
+          CLUSTER: ${{ inputs.ecs_cluster }}
+          SERVICE: ${{ inputs.ecs_service }}
+          FAMILY: ${{ inputs.task_family }}
+          CONTAINER: ${{ inputs.container_name }}
+        run: |
+          set -euo pipefail
+          TD=$(aws ecs describe-task-definition --task-definition "$FAMILY" --query taskDefinition --output json)
+          NEW=$(jq --arg IMG "$IMAGE" --arg NAME "$CONTAINER" '
+            .containerDefinitions |= map(if .name == $NAME then .image = $IMG else . end)
+            | del(.taskDefinitionArn, .revision, .status, .requiresAttributes, .compatibilities,
+                  .registeredAt, .registeredBy, .enableFaultInjection)' <<<"$TD")
+          ARN=$(aws ecs register-task-definition --cli-input-json "$NEW" \
+                  --query taskDefinition.taskDefinitionArn --output text)
+          echo "Nueva task definition: $ARN"
+          aws ecs update-service --cluster "$CLUSTER" --service "$SERVICE" \
+            --task-definition "$ARN" --desired-count 1 --force-new-deployment >/dev/null
+          aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
+          echo "Servicio $SERVICE estable con la imagen $IMAGE"
+          { echo "### Despliegue"; echo "- Imagen: \`$IMAGE\`"; echo "- Servicio: \`$SERVICE\`"; } >> "$GITHUB_STEP_SUMMARY"

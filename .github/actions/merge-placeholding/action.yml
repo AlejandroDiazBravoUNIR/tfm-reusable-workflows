@@ -1,0 +1,50 @@
+name: Merge placeholding
+description: Fusiona feature/placeholding en main (con los workflows desactivados), marca el repo como listo y reactiva los workflows (requiere GH_TOKEN).
+inputs:
+  repo:
+    description: Repositorio (owner/nombre)
+    required: true
+  branch:
+    description: Rama con los placeholders resueltos
+    required: false
+    default: feature/placeholding
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        REPO: ${{ inputs.repo }}
+        BRANCH: ${{ inputs.branch }}
+      run: |
+        set -euo pipefail
+        list_wf() { gh api "repos/$REPO/actions/workflows" --paginate --jq '.workflows[] | "\(.id) \(.state)"'; }
+
+        AHEAD=0
+        if gh api "repos/$REPO/branches/$BRANCH" >/dev/null 2>&1; then
+          AHEAD=$(gh api "repos/$REPO/compare/main...$BRANCH" --jq .ahead_by)
+        fi
+
+        if [ "$AHEAD" -gt 0 ]; then
+          echo "Desactivando workflows de $REPO..."
+          list_wf | while read -r id state; do
+            if [ "$state" = "active" ]; then gh api -X PUT "repos/$REPO/actions/workflows/$id/disable" >/dev/null; fi
+          done
+
+          URL=$(gh pr create -R "$REPO" --base main --head "$BRANCH" \
+            --title "chore: configuración inicial de la plataforma" \
+            --body "Placeholders resueltos automáticamente por la plataforma IDP.")
+          echo "PR creada: $URL"
+          for i in 1 2 3 4 5 6; do
+            if gh pr merge "$URL" -R "$REPO" --merge; then break; fi
+            if [ "$i" = 6 ]; then echo "::error::No se pudo fusionar $URL"; exit 1; fi
+            sleep 6
+          done
+        else
+          echo "Nada que fusionar en $REPO (sin rama o sin cambios)."
+        fi
+
+        gh variable set PLATFORM_READY --body true -R "$REPO"
+        echo "Activando workflows de $REPO..."
+        list_wf | while read -r id state; do
+          if [ "$state" = "disabled_manually" ]; then gh api -X PUT "repos/$REPO/actions/workflows/$id/enable" >/dev/null; fi
+        done

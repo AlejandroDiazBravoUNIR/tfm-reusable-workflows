@@ -1,0 +1,76 @@
+name: Dispatch and wait
+description: Lanza un workflow en otro repositorio y espera a que termine (requiere GH_TOKEN en el entorno).
+inputs:
+  repo:
+    description: Repositorio destino (owner/nombre)
+    required: true
+  workflow:
+    description: Fichero del workflow (p. ej. terraform-apply.yml)
+    required: true
+  ref:
+    description: Rama sobre la que se lanza
+    required: false
+    default: main
+  inputs_json:
+    description: Objeto JSON con los inputs del workflow
+    required: false
+    default: '{}'
+  timeout_minutes:
+    description: Tiempo máximo de espera
+    required: false
+    default: '60'
+outputs:
+  run_id:
+    description: ID del run lanzado
+    value: ${{ steps.dispatch.outputs.run_id }}
+runs:
+  using: composite
+  steps:
+    - id: dispatch
+      shell: bash
+      env:
+        REPO: ${{ inputs.repo }}
+        WORKFLOW: ${{ inputs.workflow }}
+        REF: ${{ inputs.ref }}
+        INPUTS_JSON: ${{ inputs.inputs_json }}
+        TIMEOUT: ${{ inputs.timeout_minutes }}
+      run: |
+        set -euo pipefail
+        args=()
+        while IFS= read -r k; do
+          v=$(jq -r --arg k "$k" '.[$k]' <<<"$INPUTS_JSON")
+          args+=(-f "$k=$v")
+        done < <(jq -r 'keys[]' <<<"$INPUTS_JSON")
+
+        START=$(date -u -d '-20 seconds' +%Y-%m-%dT%H:%M:%SZ)
+        for i in $(seq 1 12); do
+          if gh workflow run "$WORKFLOW" -R "$REPO" --ref "$REF" "${args[@]}"; then break; fi
+          if [ "$i" = 12 ]; then echo "::error::No se pudo lanzar $WORKFLOW en $REPO"; exit 1; fi
+          echo "Reintentando lanzamiento ($i/12)..."; sleep 10
+        done
+
+        RUN_ID=""
+        for i in $(seq 1 30); do
+          RUN_ID=$(gh run list -R "$REPO" --workflow "$WORKFLOW" --event workflow_dispatch --limit 10 \
+            --json databaseId,createdAt \
+            --jq "[.[] | select(.createdAt >= \"$START\")] | sort_by(.createdAt) | .[0].databaseId // empty")
+          [ -n "$RUN_ID" ] && break
+          sleep 5
+        done
+        if [ -z "$RUN_ID" ]; then echo "::error::No se encontró el run de $WORKFLOW en $REPO"; exit 1; fi
+        echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+        URL=$(gh run view "$RUN_ID" -R "$REPO" --json url --jq .url)
+        echo "Run lanzado: $URL"
+        DEADLINE=$(( $(date +%s) + TIMEOUT * 60 ))
+        while true; do
+          RES=$(gh run view "$RUN_ID" -R "$REPO" --json status,conclusion --jq '.status + " " + (.conclusion // "-")')
+          STATUS=${RES%% *}; CONC=${RES##* }
+          if [ "$STATUS" = completed ]; then
+            echo "Resultado: $CONC"
+            [ "$CONC" = success ] && exit 0
+            echo "::error::$WORKFLOW terminó con '$CONC' ($URL)"; exit 1
+          fi
+          if [ "$(date +%s)" -gt "$DEADLINE" ]; then echo "::error::Timeout esperando $WORKFLOW ($URL)"; exit 1; fi
+          sleep 15
+        done
