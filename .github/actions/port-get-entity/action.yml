@@ -1,0 +1,60 @@
+name: Get Port entity properties
+description: Fetch an entity's properties from Port using the configured API credentials.
+inputs:
+  blueprint:
+    description: Port blueprint identifier.
+    required: true
+  identifier:
+    description: Port entity identifier.
+    required: true
+outputs:
+  properties:
+    description: Entity properties as compact JSON.
+    value: ${{ steps.fetch.outputs.properties }}
+runs:
+  using: composite
+  steps:
+    - id: fetch
+      name: Fetch entity properties from Port
+      shell: bash
+      env:
+        PORT_CLIENT_ID: ${{ env.PORT_CLIENT_ID }}
+        PORT_CLIENT_SECRET: ${{ env.PORT_CLIENT_SECRET }}
+        PORT_BASE_URL: ${{ env.PORT_API_URL }}
+        BLUEPRINT: ${{ inputs.blueprint }}
+        IDENTIFIER: ${{ inputs.identifier }}
+      run: |
+        set -euo pipefail
+
+        if [[ -z "$PORT_CLIENT_ID" || -z "$PORT_CLIENT_SECRET" ]]; then
+          echo "::error::PORT_CLIENT_ID and PORT_CLIENT_SECRET are required to query Port."
+          exit 1
+        fi
+
+        if [[ ! "$IDENTIFIER" =~ ^[A-Za-z0-9._-]+$ ]]; then
+          echo "::error::Invalid Port entity identifier."
+          exit 1
+        fi
+
+        base_url="${PORT_BASE_URL:-https://api.port.io}"
+        base_url="${base_url%/}"
+        credentials=$(jq -cn \
+          --arg clientId "$PORT_CLIENT_ID" \
+          --arg clientSecret "$PORT_CLIENT_SECRET" \
+          '{clientId:$clientId,clientSecret:$clientSecret}')
+
+        token_response=$(curl --fail-with-body --silent --show-error \
+          --header 'Content-Type: application/json' \
+          --data "$credentials" \
+          "$base_url/v1/auth/access_token")
+
+        access_token=$(jq -er '.accessToken' <<< "$token_response")
+        echo "::add-mask::$access_token"
+
+        entity_response=$(curl --fail-with-body --silent --show-error \
+          --header "Authorization: Bearer $access_token" \
+          --header 'Content-Type: application/json' \
+          "$base_url/v1/blueprints/$BLUEPRINT/entities/$IDENTIFIER")
+
+        properties=$(jq -cer '.entity.properties | select(type == "object")' <<< "$entity_response")
+        echo "properties=$properties" >> "$GITHUB_OUTPUT"

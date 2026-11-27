@@ -14,5 +14,6 @@ Biblioteca central de workflows y acciones compuestas que usan el resto de repos
 | `.github/actions/dispatch-and-wait` | Lanza un workflow en otro repo y espera su resultado |
 | `.github/actions/create-from-template` | Crea un repo desde un template y resuelve placeholders en la rama `feature/placeholding` |
 | `.github/actions/merge-placeholding` | Fusiona `feature/placeholding` en `main` y activa los workflows del repo |
-| `.github/actions/port-log` | Escribe un mensaje en la ejecución de Port |
+| `.github/actions/port-get-entity` | Recupera propiedades de una entidad de Port por blueprint e identificador |
+| `.github/actions/port-workflow-report` | Escribe mensajes y el resultado en una ejecución de Port Workflows |
 | `.github/actions/port-upsert` | Crea o actualiza una entidad en el catálogo de Port |

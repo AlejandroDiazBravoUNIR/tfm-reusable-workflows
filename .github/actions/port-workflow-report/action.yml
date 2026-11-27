@@ -1,0 +1,90 @@
+name: Report progress to Port Workflow
+description: Report progress messages and the final result to a Port Workflow node run.
+inputs:
+  log_message:
+    description: Progress message to append to the Port Workflow node run.
+    required: false
+    default: ""
+  status:
+    description: Final status, SUCCESS or FAILURE.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Report to Port Workflow
+      shell: bash
+      env:
+        PORT_NODE_RUN_ID: ${{ env.PORT_WORKFLOW_NODE_RUN_ID }}
+        PORT_CLIENT_ID: ${{ env.PORT_CLIENT_ID }}
+        PORT_CLIENT_SECRET: ${{ env.PORT_CLIENT_SECRET }}
+        PORT_LOG_MESSAGE: ${{ inputs.log_message }}
+        PORT_RUN_STATUS: ${{ inputs.status }}
+        PORT_BASE_URL: ${{ env.PORT_API_URL }}
+      run: |
+        set -euo pipefail
+
+        if [[ -z "$PORT_NODE_RUN_ID" ]]; then
+          echo "Port workflow context not supplied; skipping report."
+          exit 0
+        fi
+
+        if [[ ! "$PORT_NODE_RUN_ID" =~ ^wfnr_[A-Za-z0-9_-]+$ ]]; then
+          echo "::error::PORT_WORKFLOW_NODE_RUN_ID must be a Port Workflow node run ID (wfnr_...)."
+          exit 1
+        fi
+
+        result=""
+        case "$PORT_RUN_STATUS" in
+          "") ;;
+          SUCCESS) result="SUCCESS" ;;
+          FAILURE) result="FAILED" ;;
+          *)
+            echo "::error::status must be SUCCESS or FAILURE."
+            exit 1
+            ;;
+        esac
+
+        if [[ -z "$PORT_CLIENT_ID" || -z "$PORT_CLIENT_SECRET" ]]; then
+          echo "::error::PORT_CLIENT_ID and PORT_CLIENT_SECRET are required to report to Port."
+          exit 1
+        fi
+
+        base_url="${PORT_BASE_URL:-https://api.port.io}"
+        base_url="${base_url%/}"
+        credentials=$(jq -cn \
+          --arg clientId "$PORT_CLIENT_ID" \
+          --arg clientSecret "$PORT_CLIENT_SECRET" \
+          '{clientId:$clientId,clientSecret:$clientSecret}')
+
+        token_response=$(curl --fail-with-body --silent --show-error \
+          --header 'Content-Type: application/json' \
+          --data "$credentials" \
+          "$base_url/v1/auth/access_token")
+
+        access_token=$(jq -er '.accessToken' <<< "$token_response")
+        echo "::add-mask::$access_token"
+
+        if [[ -n "$PORT_LOG_MESSAGE" ]]; then
+          log_payload=$(jq -cn --arg message "$PORT_LOG_MESSAGE" \
+            '{logs:[{level:"INFO",message:$message}]}')
+
+          curl --fail-with-body --silent --show-error \
+            --request POST \
+            --header "Authorization: Bearer $access_token" \
+            --header 'Content-Type: application/json' \
+            --data "$log_payload" \
+            "$base_url/v1/workflows/nodes/runs/$PORT_NODE_RUN_ID/logs"
+        fi
+
+        if [[ -n "$result" ]]; then
+          status_payload=$(jq -cn --arg result "$result" \
+            '{status:"COMPLETED",result:$result}')
+
+          curl --fail-with-body --silent --show-error \
+            --request PATCH \
+            --header "Authorization: Bearer $access_token" \
+            --header 'Content-Type: application/json' \
+            --data "$status_payload" \
+            "$base_url/v1/workflows/nodes/runs/$PORT_NODE_RUN_ID"
+        fi
